@@ -1,0 +1,66 @@
+name: iOS Build
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          sw_vers
+
+      - name: Ensure Xcode project exists
+        run: |
+          if [ ! -d "BeautyPro.xcodeproj" ]; then
+            if ! command -v xcodegen >/dev/null 2>&1; then
+              brew install xcodegen || brew upgrade xcodegen
+            fi
+            xcodegen generate
+          fi
+          ls -la
+
+      - name: Build (no codesign)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project BeautyPro.xcodeproj \
+            -scheme BeautyPro \
+            -sdk iphoneos \
+            -configuration Release \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            build 2>&1 | tee build.log
+
+      - name: Package unsigned IPA
+        run: |
+          cd build/Build/Products/Release-iphoneos
+          ls -la
+          rm -rf Payload BeautyPro-unsigned.ipa
+          mkdir -p Payload
+          cp -R BeautyPro.app Payload/
+          zip -qry BeautyPro-unsigned.ipa Payload
+          ls -lh BeautyPro-unsigned.ipa
+          unzip -l BeautyPro-unsigned.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: BeautyPro-unsigned-ipa
+          path: build/Build/Products/Release-iphoneos/BeautyPro-unsigned.ipa
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
