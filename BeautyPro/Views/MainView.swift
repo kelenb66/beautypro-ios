@@ -49,6 +49,9 @@ struct MainView: View {
         .sheet(isPresented: $showBackups) {
             BackupsView().environmentObject(state)
         }
+        .sheet(isPresented: $state.showInbox) {
+            ImportSourceView().environmentObject(state)
+        }
     }
 
     // MARK: - 头部
@@ -169,6 +172,27 @@ struct MainView: View {
                 }
             }
             .buttonStyle(GoldButtonStyle(filled: true))
+            .disabled(state.busy)
+
+            Button {
+                Haptics.tap()
+                state.refreshInbox()
+                state.showInbox = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "tray.and.arrow.down")
+                        .font(.system(size: 12))
+                    Text("选不中文件？用 Inbox 通道导入")
+                        .font(Theme.cn(12))
+                }
+                .foregroundColor(Theme.gold)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 8)
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .stroke(Theme.gold.opacity(0.45), lineWidth: 0.7)
+                )
+            }
             .disabled(state.busy)
 
             LazyVGrid(columns: columns, spacing: 10) {

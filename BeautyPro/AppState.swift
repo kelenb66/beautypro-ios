@@ -8,6 +8,26 @@
 import Foundation
 import SwiftUI
 
+struct InboxCandidate: Identifiable {
+    let id = UUID()
+    let url: URL
+    let size: Int64
+
+    var name: String { url.lastPathComponent }
+    var ext: String { url.pathExtension.lowercased() }
+
+    var supported: Bool { ["zip", "pak"].contains(ext) }
+
+    var kindLabel: String {
+        switch ext {
+        case "zip": return "ZIP 压缩包"
+        case "pak": return "PAK 资源"
+        case "sig": return "签名文件"
+        default: return ext.uppercased() + " 文件"
+        }
+    }
+}
+
 final class AppState: ObservableObject {
 
     enum Phase {
@@ -35,6 +55,8 @@ final class AppState: ObservableObject {
     @Published var scanRootLabel: String = "沙箱工作区"
     @Published var shareURL: URL?
     @Published var showShare: Bool = false
+    @Published var showInbox: Bool = false
+    @Published var inboxItems: [InboxCandidate] = []
 
     let log = LogStore()
     let work: WorkDirs
@@ -52,7 +74,7 @@ final class AppState: ObservableObject {
     }
 
     func boot() {
-        log.info("可乐美化包 Pro 启动 · v1.0.0 · by可乐")
+        log.info("可乐美化包 Pro 启动 · v1.1.0 · by可乐")
         log.info("工作区：Documents/BeautyPro")
         bridge = BridgeFactory.make(log: log)
         mode = bridge.mode
@@ -105,7 +127,38 @@ final class AppState: ObservableObject {
             defer { if accessed { url.stopAccessingSecurityScopedResource() } }
             let fm = FileManager.default
 
-            // 1. 拷进 Inbox
+            // 0. 选中的是文件夹：整目录复制进工作区再扫描
+            let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+            if isDirectory {
+                let stamp = FileOps.timestamp()
+                let dest = self.work.extract.appendingPathComponent("DIR_\(stamp)", isDirectory: true)
+                do {
+                    try FileOps.ensureDirectory(dest)
+                    let inner = dest.appendingPathComponent(url.lastPathComponent, isDirectory: true)
+                    try fm.copyItem(at: url, to: inner)
+                    self.log.ok("目录已导入：\(url.lastPathComponent)")
+                    let items = PakScanner.scan(root: inner) { done, total in
+                        DispatchQueue.main.async {
+                            self.progress = Double(done) / Double(max(total, 1))
+                            self.progressText = "指纹计算 \(done)/\(total)"
+                        }
+                    }
+                    self.writeManifest(items: items, note: "导入文件夹 \(url.lastPathComponent)")
+                    self.finishSuccess(items, label: "目录 \(url.lastPathComponent)")
+                } catch {
+                    self.fail("导入目录失败", error.localizedDescription)
+                }
+                return
+            }
+
+            // 1. 先挡掉不支持的压缩格式，别等到解压才报错
+            let ext = url.pathExtension.lowercased()
+            if ["7z", "rar", "tar", "gz", "bz2", "xz"].contains(ext) {
+                self.fail("不支持该格式", "\(ext.uppercased()) 需要先解压成 zip 再导入")
+                return
+            }
+
+            // 2. 拷进 Inbox
             let inboxURL = self.work.inbox.appendingPathComponent(name)
             try? fm.removeItem(at: inboxURL)
             do {
@@ -348,6 +401,44 @@ final class AppState: ObservableObject {
         }
         shareURL = work.manifest
         showShare = true
+    }
+
+    // MARK: - Inbox 通道（不经过系统选择器）
+
+    /// 扫描 App 自己「文件」目录里可以直接导入的包。
+    /// 路径：文件 App → 我的 iPhone → 可乐美化包 → BeautyPro/Inbox
+    func refreshInbox() {
+        let fm = FileManager.default
+        var found: [InboxCandidate] = []
+        let docs = work.root.deletingLastPathComponent()
+        for dir in [work.inbox, docs] {
+            guard let urls = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.fileSizeKey, .isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+            for u in urls {
+                if u.lastPathComponent == "BeautyPro" { continue }
+                let isDir = (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+                if isDir { continue }
+                let ext = u.pathExtension.lowercased()
+                guard ["zip", "pak", "sig", "7z", "rar"].contains(ext) else { continue }
+                found.append(InboxCandidate(url: u, size: FileOps.fileSize(u)))
+            }
+        }
+        let list = found.sorted { $0.name < $1.name }
+        DispatchQueue.main.async { self.inboxItems = list }
+        log.info("Inbox 扫描：\(list.count) 个候选文件")
+    }
+
+    func importInbox(_ item: InboxCandidate) {
+        guard item.supported else {
+            showToast("只支持 zip / pak，\(item.ext) 请先自行解压")
+            log.warn("跳过不支持的文件：\(item.name)")
+            return
+        }
+        showInbox = false
+        handleImport(url: item.url)
     }
 
     // MARK: - 工具

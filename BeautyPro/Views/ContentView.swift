@@ -11,10 +11,10 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @EnvironmentObject var state: AppState
 
+    /// public.item 是所有文件/文件夹的根类型，用它不会把第三方格式（7z、rar、
+    /// 网盘导出的奇怪后缀）灰掉；具体能不能处理交给解压那一层判断。
     private var importTypes: [UTType] {
-        var types: [UTType] = [.zip, .archive, .data]
-        if let pak = UTType(filenameExtension: "pak") { types.append(pak) }
-        return types
+        [.item]
     }
 
     var body: some View {
