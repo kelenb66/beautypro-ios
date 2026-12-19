@@ -167,12 +167,18 @@ struct MainView: View {
                 state.showImporter = true
             } label: {
                 HStack(spacing: 8) {
-                    Image(systemName: "square.and.arrow.down")
-                    Text("导入 pak 压缩包")
+                    Image(systemName: "square.and.arrow.up")
+                    Text("上传 pak（可多选）")
                 }
             }
             .buttonStyle(GoldButtonStyle(filled: true))
             .disabled(state.busy)
+
+            Text("一次可以选多个 pak，pak + sig 一起选也行；选 zip 或文件夹同样能处理。")
+                .font(Theme.cn(10))
+                .foregroundColor(Theme.sub)
+                .fixedSize(horizontal: false, vertical: true)
+                .padding(.horizontal, 2)
 
             Button {
                 Haptics.tap()
@@ -182,7 +188,7 @@ struct MainView: View {
                 HStack(spacing: 6) {
                     Image(systemName: "tray.and.arrow.down")
                         .font(.system(size: 12))
-                    Text("选不中文件？用 Inbox 通道导入")
+                    Text("选不中文件？用 Inbox 通道上传")
                         .font(Theme.cn(12))
                 }
                 .foregroundColor(Theme.gold)
@@ -311,7 +317,7 @@ struct MainView: View {
                     Image(systemName: "shippingbox")
                         .font(.system(size: 22))
                         .foregroundColor(Theme.hair)
-                    Text("还没有资源，先导入一个 pak 压缩包")
+                    Text("还没有资源，点上面「上传 pak」")
                         .font(Theme.cn(12))
                         .foregroundColor(Theme.sub)
                 }

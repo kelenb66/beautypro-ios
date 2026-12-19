@@ -16,13 +16,15 @@ struct InboxCandidate: Identifiable {
     var name: String { url.lastPathComponent }
     var ext: String { url.pathExtension.lowercased() }
 
-    var supported: Bool { ["zip", "pak"].contains(ext) }
+    var supported: Bool { ["zip", "pak", "sig", "ucas", "utoc"].contains(ext) }
 
     var kindLabel: String {
         switch ext {
         case "zip": return "ZIP 压缩包"
         case "pak": return "PAK 资源"
         case "sig": return "签名文件"
+        case "ucas": return "UCAS 资源"
+        case "utoc": return "UTOC 索引"
         default: return ext.uppercased() + " 文件"
         }
     }
@@ -41,7 +43,7 @@ final class AppState: ObservableObject {
     @Published var mode: BridgeMode = .fallback
     @Published var busy: Bool = false
     @Published var title: String = "待机"
-    @Published var detail: String = "等待导入资源包"
+    @Published var detail: String = "等待上传 pak"
     @Published var progress: Double = 0
     @Published var progressText: String = ""
     @Published var paks: [PakItem] = []
@@ -74,7 +76,7 @@ final class AppState: ObservableObject {
     }
 
     func boot() {
-        log.info("可乐美化包 Pro 启动 · v1.1.0 · by可乐")
+        log.info("可乐美化包 Pro 启动 · v1.2.0 · by可乐")
         log.info("工作区：Documents/BeautyPro")
         bridge = BridgeFactory.make(log: log)
         mode = bridge.mode
@@ -85,7 +87,7 @@ final class AppState: ObservableObject {
             refreshApps()
         } else {
             title = "导出模式"
-            detail = "当前签名无跨容器权限，走解压 / 备份 / 导出流程"
+            detail = "直接上传 pak 即可识别，备份后按清单手动替换"
         }
         refreshBackups()
         log.info("模式：\(mode.rawValue)（\(mode.title)）")
@@ -112,111 +114,161 @@ final class AppState: ObservableObject {
         return apps.first { $0.bundleID == id }
     }
 
-    // MARK: - 导入压缩包
+    // MARK: - 上传 pak（主入口，支持多选）
 
+    /// 单文件入口（Inbox 通道用）。
     func handleImport(url: URL) {
-        guard !busy else { return }
-        let accessed = url.startAccessingSecurityScopedResource()
-        let name = url.lastPathComponent
+        handleImportSelection([url])
+    }
 
-        setBusy(true, "解析压缩包", "正在读取 \(name)")
-        log.info("导入：\(name)")
-        lastImportName = name
+    /// 主入口：一次可以选多个 pak，也可以混选 pak + sig，或 zip、文件夹。
+    /// 选中什么就收什么，不做格式门槛，处理不了的逐条报明原因。
+    func handleImportSelection(_ urls: [URL]) {
+        guard !busy, !urls.isEmpty else { return }
+
+        let names = urls.map { $0.lastPathComponent }
+        lastImportName = urls.count == 1 ? names[0] : "\(urls.count) 个文件"
+        setBusy(true, "读取资源", urls.count == 1 ? names[0] : "共 \(urls.count) 项")
+        log.info("上传 \(urls.count) 项：\(names.joined(separator: "、"))")
+
+        let scoped: [(URL, Bool)] = urls.map { ($0, $0.startAccessingSecurityScopedResource()) }
 
         ioQueue.async {
-            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            defer {
+                for (u, started) in scoped where started {
+                    u.stopAccessingSecurityScopedResource()
+                }
+            }
+
             let fm = FileManager.default
+            let stamp = FileOps.timestamp()
+            let dropDir = self.work.extract.appendingPathComponent("PAKS_\(stamp)", isDirectory: true)
+            try? FileOps.ensureDirectory(dropDir)
 
-            // 0. 选中的是文件夹：整目录复制进工作区再扫描
-            let isDirectory = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
-            if isDirectory {
-                let stamp = FileOps.timestamp()
-                let dest = self.work.extract.appendingPathComponent("DIR_\(stamp)", isDirectory: true)
-                do {
-                    try FileOps.ensureDirectory(dest)
-                    let inner = dest.appendingPathComponent(url.lastPathComponent, isDirectory: true)
-                    try fm.copyItem(at: url, to: inner)
-                    self.log.ok("目录已导入：\(url.lastPathComponent)")
-                    let items = PakScanner.scan(root: inner) { done, total in
-                        DispatchQueue.main.async {
-                            self.progress = Double(done) / Double(max(total, 1))
-                            self.progressText = "指纹计算 \(done)/\(total)"
+            var collected: [PakItem] = []
+            var skipped: [String] = []
+            var notes: [String] = []
+            let total = max(scoped.count, 1)
+
+            for (index, pair) in scoped.enumerated() {
+                let url = pair.0
+                self.reportProgress(Double(index) / Double(total),
+                                    "处理 \(index + 1)/\(scoped.count) · \(url.lastPathComponent)")
+
+                let ext = url.pathExtension.lowercased()
+                let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
+
+                // ① 文件夹：整目录复制后扫描
+                if isDir {
+                    let dest = dropDir.appendingPathComponent(url.lastPathComponent, isDirectory: true)
+                    do {
+                        if fm.fileExists(atPath: dest.path) { try? fm.removeItem(at: dest) }
+                        try fm.copyItem(at: url, to: dest)
+                        let items = PakScanner.scan(root: dest)
+                        collected.append(contentsOf: items)
+                        notes.append("文件夹 \(url.lastPathComponent)")
+                        self.log.ok("文件夹已加入：\(url.lastPathComponent)（\(items.count) 个文件）")
+                    } catch {
+                        skipped.append(url.lastPathComponent)
+                        self.log.err("文件夹复制失败：\(url.lastPathComponent) — \(error.localizedDescription)")
+                    }
+                    continue
+                }
+
+                // ② zip：解压后扫描（兼容老包）
+                if ext == "zip" {
+                    do {
+                        let reader = try ZipArchiveReader(url: url)
+                        self.log.info("\(url.lastPathComponent)：\(reader.entries.count) 个条目，约 \(FileOps.humanSize(Int64(reader.totalUncompressed)))")
+                        let outDir = dropDir.appendingPathComponent("Z\(index)_\(FileOps.timestamp())", isDirectory: true)
+                        try FileOps.ensureDirectory(outDir)
+                        var lastReport = Date.distantPast
+                        try reader.extractAll(to: outDir) { done, all, _ in
+                            let now = Date()
+                            if now.timeIntervalSince(lastReport) > 0.08 || done == all {
+                                lastReport = now
+                                self.reportProgress(Double(done) / Double(max(all, 1)),
+                                                    "解压 \(done)/\(all)")
+                            }
                         }
+                        let items = PakScanner.scan(root: outDir)
+                        collected.append(contentsOf: items)
+                        notes.append("压缩包 \(url.lastPathComponent)")
+                        self.log.ok("解压完成：\(url.lastPathComponent)（\(items.count) 个文件）")
+                    } catch {
+                        skipped.append(url.lastPathComponent)
+                        self.log.err("解压失败：\(url.lastPathComponent) — \(error.localizedDescription)")
                     }
-                    self.writeManifest(items: items, note: "导入文件夹 \(url.lastPathComponent)")
-                    self.finishSuccess(items, label: "目录 \(url.lastPathComponent)")
-                } catch {
-                    self.fail("导入目录失败", error.localizedDescription)
+                    continue
                 }
-                return
-            }
 
-            // 1. 先挡掉不支持的压缩格式，别等到解压才报错
-            let ext = url.pathExtension.lowercased()
-            if ["7z", "rar", "tar", "gz", "bz2", "xz"].contains(ext) {
-                self.fail("不支持该格式", "\(ext.uppercased()) 需要先解压成 zip 再导入")
-                return
-            }
+                // ③ 其它压缩格式：明确拒绝
+                if ["7z", "rar", "tar", "gz", "bz2", "xz"].contains(ext) {
+                    skipped.append(url.lastPathComponent)
+                    self.log.err("跳过 \(url.lastPathComponent)：\(ext.uppercased()) 需先解压，或直接上传 pak")
+                    continue
+                }
 
-            // 2. 拷进 Inbox
-            let inboxURL = self.work.inbox.appendingPathComponent(name)
-            try? fm.removeItem(at: inboxURL)
-            do {
-                try fm.copyItem(at: url, to: inboxURL)
-            } catch {
-                self.fail("复制失败", error.localizedDescription)
-                return
-            }
-
-            if url.pathExtension.lowercased() == "pak" {
-                // 直接是 pak：不用解压，放进 extract 里当作扫描结果
-                let dest = self.work.extract.appendingPathComponent(name)
-                try? fm.removeItem(at: dest)
-                try? fm.copyItem(at: inboxURL, to: dest)
-                let items = PakScanner.scan(root: self.work.extract)
-                self.writeManifest(items: items, note: "单个 pak 文件导入")
-                self.finishSuccess(items, label: "沙箱工作区（单个 pak）")
-                return
-            }
-
-            // 2. 解压
-            do {
-                let reader = try ZipArchiveReader(url: inboxURL)
-                self.log.info("压缩包条目 \(reader.entries.count) 个，解压后约 \(FileOps.humanSize(Int64(reader.totalUncompressed)))")
-                let stamp = FileOps.timestamp()
-                let outDir = self.work.extract.appendingPathComponent("EX_\(stamp)", isDirectory: true)
-                try FileOps.ensureDirectory(outDir)
-                var lastReport = Date.distantPast
-                try reader.extractAll(to: outDir) { done, total, name in
-                    let pct = total > 0 ? Double(done) / Double(total) : 0
-                    let now = Date()
-                    if now.timeIntervalSince(lastReport) > 0.08 || done == total {
-                        lastReport = now
-                        DispatchQueue.main.async {
-                            self.progress = pct
-                            self.progressText = "\(done)/\(total) \(name)"
+                // ④ 单个资源文件：pak / sig / ucas / utoc
+                var target = url
+                let insideSandbox = url.standardizedFileURL.path
+                    .hasPrefix(self.work.root.standardizedFileURL.path)
+                if !insideSandbox {
+                    do {
+                        var dst = dropDir.appendingPathComponent(url.lastPathComponent)
+                        if fm.fileExists(atPath: dst.path) {
+                            let base = url.deletingPathExtension().lastPathComponent
+                            dst = dropDir.appendingPathComponent("\(base)_\(index).\(url.pathExtension)")
                         }
+                        if fm.fileExists(atPath: dst.path) { try? fm.removeItem(at: dst) }
+                        try fm.copyItem(at: url, to: dst)
+                        target = dst
+                    } catch {
+                        skipped.append(url.lastPathComponent)
+                        self.log.err("复制失败：\(url.lastPathComponent) — \(error.localizedDescription)")
+                        continue
                     }
                 }
-                self.log.ok("解压完成：\(outDir.lastPathComponent)")
-                let items = PakScanner.scan(root: outDir) { done, total in
-                    DispatchQueue.main.async {
-                        self.progressText = "指纹计算 \(done)/\(total)"
-                        self.progress = Double(done) / Double(max(total, 1))
-                    }
+
+                let kind = PakKind.from(target)
+                let size = FileOps.fileSize(target)
+                self.reportProgress(Double(index) / Double(total), "计算指纹 \(target.lastPathComponent)")
+                let hash: String
+                switch kind {
+                case .pak, .sig, .ucas, .utoc: hash = PakScanner.sha256(target)
+                case .other: hash = "—"
                 }
-                self.writeManifest(items: items, note: "从 \(name) 解压")
-                self.finishSuccess(items, label: "解压目录 \(outDir.lastPathComponent)")
-            } catch {
-                self.fail("解压失败", error.localizedDescription)
-                self.log.err("\(error.localizedDescription)")
-                DispatchQueue.main.async {
-                    self.title = "导入失败"
-                    self.detail = error.localizedDescription
-                }
+                let modified = (try? target.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? Date()
+                collected.append(PakItem(
+                    url: target,
+                    relativePath: target.lastPathComponent,
+                    size: size,
+                    sha256: hash,
+                    kind: kind,
+                    modified: modified
+                ))
+                self.log.ok("已加入：\(target.lastPathComponent) · \(FileOps.humanSize(size))")
             }
+
+            guard !collected.isEmpty else {
+                self.fail("没有可用的资源",
+                          skipped.isEmpty ? "没读到任何文件" : "已跳过：\(skipped.joined(separator: "、"))")
+                return
+            }
+
+            let note = notes.isEmpty
+                ? "直接上传 \(collected.count) 个文件"
+                : notes.joined(separator: "；")
+            self.writeManifest(items: collected, note: note)
+
+            if !skipped.isEmpty {
+                self.log.warn("跳过 \(skipped.count) 项：\(skipped.joined(separator: "、"))")
+            }
+            self.finishSuccess(collected, label: "已上传 \(collected.count) 项")
         }
     }
+
+    // MARK: - 清单
 
     private func writeManifest(items: [PakItem], note: String) {
         let entries = items.map {
@@ -226,17 +278,12 @@ final class AppState: ObservableObject {
         let manifest = ManifestWriter.build(entries: entries, mode: mode,
                                             sourceLabel: lastImportName, note: note)
         if ManifestWriter.write(manifest, to: work.manifest) {
-            log.ok("manifest.json 已生成")
+            log.ok("manifest.json 已生成（\(entries.count) 条）")
         } else {
             log.err("manifest.json 写入失败")
         }
-        // 同时留一份到 Export，方便直接通过「文件」App 取走
         ManifestWriter.write(manifest, to: work.export.appendingPathComponent("manifest.json"))
-        ManifestWriter.write(manifest, to: backupManifestCopy())
-    }
-
-    private func backupManifestCopy() -> URL {
-        work.export.appendingPathComponent("manifest_latest.json")
+        ManifestWriter.write(manifest, to: work.export.appendingPathComponent("manifest_latest.json"))
     }
 
     private func finishSuccess(_ items: [PakItem], label: String) {
@@ -286,7 +333,7 @@ final class AppState: ObservableObject {
     func makeBackup() {
         guard !busy else { return }
         guard !paks.isEmpty else {
-            showToast("先导入并识别资源包")
+            showToast("先上传 pak")
             return
         }
         setBusy(true, "备份中", "正在复制 \(paks.count) 个文件")
@@ -359,6 +406,10 @@ final class AppState: ObservableObject {
 
     func exportPackage() {
         guard !busy else { return }
+        guard !paks.isEmpty else {
+            showToast("先上传 pak")
+            return
+        }
         setBusy(true, "导出中", "打包到 Export")
         ioQueue.async {
             let stamp = FileOps.timestamp()
@@ -366,7 +417,6 @@ final class AppState: ObservableObject {
             do {
                 try FileOps.ensureDirectory(dir)
                 let fm = FileManager.default
-                // 把当前扫描结果原样复制过去
                 for item in self.paks {
                     let flat = item.relativePath.replacingOccurrences(of: "/", with: "__")
                     let dst = dir.appendingPathComponent(flat)
@@ -422,7 +472,7 @@ final class AppState: ObservableObject {
                 let isDir = (try? u.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
                 if isDir { continue }
                 let ext = u.pathExtension.lowercased()
-                guard ["zip", "pak", "sig", "7z", "rar"].contains(ext) else { continue }
+                guard ["zip", "pak", "sig", "ucas", "utoc", "7z", "rar"].contains(ext) else { continue }
                 found.append(InboxCandidate(url: u, size: FileOps.fileSize(u)))
             }
         }
@@ -433,15 +483,33 @@ final class AppState: ObservableObject {
 
     func importInbox(_ item: InboxCandidate) {
         guard item.supported else {
-            showToast("只支持 zip / pak，\(item.ext) 请先自行解压")
+            showToast("\(item.ext.uppercased()) 需先解压，或直接上传 pak")
             log.warn("跳过不支持的文件：\(item.name)")
             return
         }
         showInbox = false
-        handleImport(url: item.url)
+        handleImportSelection([item.url])
+    }
+
+    /// Inbox 里支持的文件一次性全导入。
+    func importAllInbox() {
+        let list = inboxItems.filter { $0.supported }
+        guard !list.isEmpty else {
+            showToast("Inbox 里没有可导入的文件")
+            return
+        }
+        showInbox = false
+        handleImportSelection(list.map { $0.url })
     }
 
     // MARK: - 工具
+
+    private func reportProgress(_ value: Double, _ text: String) {
+        DispatchQueue.main.async {
+            self.progress = min(max(value, 0), 1)
+            self.progressText = text
+        }
+    }
 
     private func setBusy(_ busy: Bool, _ title: String, _ detail: String) {
         DispatchQueue.main.async {

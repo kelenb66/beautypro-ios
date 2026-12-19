@@ -59,11 +59,12 @@ struct ContentView: View {
         .preferredColorScheme(.dark)
         .fileImporter(
             isPresented: $state.showImporter,
-            allowedContentTypes: importTypes
+            allowedContentTypes: importTypes,
+            allowsMultipleSelection: true
         ) { result in
             switch result {
-            case .success(let url):
-                state.handleImport(url: url)
+            case .success(let urls):
+                state.handleImportSelection(urls)
             case .failure(let error):
                 state.showToast("选择文件失败：\(error.localizedDescription)")
             }

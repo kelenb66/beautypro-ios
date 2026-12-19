@@ -1,6 +1,6 @@
 # 可乐美化包 Pro
 
-免越狱侧载的 pak 资源管理工具：导入压缩包 → 解压 → 识别 → 备份 → 导入 / 还原。
+免越狱侧载的 pak 资源管理工具：**直接上传 pak**（支持多选）→ 识别 → 备份 → 导入 / 还原，zip 与文件夹同样兼容。
 
 - 项目名：可乐美化包 Pro
 - Bundle ID：`com.cola.beautypro`
@@ -75,7 +75,17 @@ xcodebuild -project BeautyPro.xcodeproj -scheme BeautyPro \
 
 未签名 ipa 没有跨容器权限，安装后默认就是 FALLBACK 模式，走导出流程。
 
-## 五、FALLBACK 模式怎么替换资源
+## 五、主流程（直接上传 pak，不需要压缩包）
+
+1. 主界面点「**上传 pak（可多选）**」，在文件 App 里勾选 pak（pak + sig 一起选更好）
+2. 自动落进工作区 `Documents/BeautyPro/Extract/PAKS_时间戳/`，实时算 SHA-256
+3. 生成 `manifest.json`：文件名、相对路径、沙箱路径、大小、哈希、类型
+4. 点「备份当前」留退路，点「导出到文件」把整组 pak + 清单拷到「文件」App
+5. 用重签工具的文件管理能力或 Filza，按清单里的路径覆盖目标目录
+
+选 zip 会解压后一起识别，选文件夹会整目录复制后识别——三种入口合并成同一份清单。
+
+## 五之二、FALLBACK 模式怎么替换资源
 
 1. 导入 `xxx.zip`（内含 pak）
 2. 看主界面「资源清单」，确认 pak 与 sig 都在

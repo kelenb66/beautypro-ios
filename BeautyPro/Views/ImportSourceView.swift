@@ -22,6 +22,26 @@ struct ImportSourceView: View {
                 VStack(spacing: 0) {
                     instructionCard
 
+                    if !state.inboxItems.isEmpty {
+                        Button {
+                            Haptics.tap()
+                            state.importAllInbox()
+                        } label: {
+                            Text("全部导入（\(state.inboxItems.filter { $0.supported }.count) 项）")
+                                .font(Theme.cn(12, .medium))
+                                .foregroundColor(Theme.bg)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 10)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(Theme.gold)
+                                )
+                        }
+                        .disabled(state.busy)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 10)
+                    }
+
                     if state.inboxItems.isEmpty {
                         VStack(spacing: 8) {
                             Image(systemName: "tray")
@@ -83,14 +103,14 @@ struct ImportSourceView: View {
 
     private var instructionCard: some View {
         VStack(alignment: .leading, spacing: 6) {
-            Text("把压缩包放到这里")
+            Text("把 pak / zip 放到这里")
                 .font(Theme.cn(12, .semibold))
                 .foregroundColor(Theme.text)
             Text("文件 App → 我的 iPhone → 可乐美化包 → BeautyPro → Inbox")
                 .font(Theme.mono(9))
                 .foregroundColor(Theme.gold)
                 .fixedSize(horizontal: false, vertical: true)
-            Text("也可以用爱思 / Filza 直接把 zip 拷进上面这个目录，然后点左上角刷新。")
+            Text("也可以用爱思 / Filza 直接把 pak 推进上面这个目录，然后点左上角刷新。")
                 .font(Theme.cn(10))
                 .foregroundColor(Theme.sub)
                 .fixedSize(horizontal: false, vertical: true)
