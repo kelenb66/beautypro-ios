@@ -183,7 +183,7 @@ final class ZipArchiveReader {
                 // 本地头：30 字节定长 + 文件名 + 扩展字段
                 let lh = entry.localHeaderOffset
                 guard lh >= 0, lh + 30 <= raw.count else { throw ZipError.badEntry(entry.name) }
-                guard Self.u32(raw, lh) == locSig else { throw ZipError.badEntry(entry.name) }
+                guard Self.u32(raw, lh) == Self.locSig else { throw ZipError.badEntry(entry.name) }
                 let nameLen = Int(Self.u16(raw, lh + 26))
                 let extraLen = Int(Self.u16(raw, lh + 28))
                 let dataStart = lh + 30 + nameLen + extraLen
